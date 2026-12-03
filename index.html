@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PDF QuickEdit — Editor Rápido de Textos e Carimbos em PDF</title>
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <div class="brand">
+          <div class="logo" aria-hidden="true">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+              <polyline points="14 2 14 8 20 8"/>
+              <line x1="9" y1="15" x2="15" y2="15"/>
+            </svg>
+          </div>
+          <div>
+            <h1>PDF QuickEdit</h1>
+            <p class="subtitle">
+              Editor rápido para remover ou substituir carimbos, rodapés e textos repetidos em PDFs — preservando o conteúdo abaixo, links e bookmarks.
+            </p>
+          </div>
+        </div>
+        <span class="badge">
+          <span class="dot"></span>
+          100% Client-Side
+        </span>
+      </header>
+
+      <section class="card">
+        <div class="step-head">
+          <span class="step-num">1</span>
+          <h2>Selecione o arquivo PDF</h2>
+          <button id="resetBtn" class="btn ghost small hidden" type="button">Trocar arquivo</button>
+        </div>
+
+        <div id="dropzone" class="dropzone" tabindex="0">
+          <input id="fileInput" type="file" accept="application/pdf" hidden />
+          <div class="dropzone-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="17 8 12 3 7 8"/>
+              <line x1="12" y1="3" x2="12" y2="15"/>
+            </svg>
+          </div>
+          <p id="fileLabel">Arraste um PDF aqui ou <strong>clique para selecionar</strong></p>
+          <span id="fileMeta" class="muted">Processamento local em memória. Nenhum arquivo é enviado para servidores.</span>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="step-head">
+          <span class="step-num">2</span>
+          <h2>Defina o texto a editar</h2>
+        </div>
+
+        <div class="form-grid">
+          <div class="field">
+            <label for="targetsInput">
+              Texto(s) alvo <span class="muted">(um trecho por linha)</span>
+            </label>
+            <textarea
+              id="targetsInput"
+              rows="3"
+              placeholder="Ex.:&#10;RASCUNHO — NÃO DISTRIBUIR&#10;Confidencial • Uso Interno"
+            ></textarea>
+            <div id="suggestionsRow" class="suggestions hidden">
+              <span class="muted">Textos repetidos detectados (clique para adicionar/remover):</span>
+              <div id="suggestionChips" class="chips"></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Operação</label>
+            <div class="segmented">
+              <label class="seg-option">
+                <input type="radio" name="mode" value="remove" checked />
+                <span>Remover texto</span>
+              </label>
+              <label class="seg-option">
+                <input type="radio" name="mode" value="replace" />
+                <span>Substituir texto</span>
+              </label>
+            </div>
+            <input
+              id="replacementInput"
+              type="text"
+              class="hidden"
+              placeholder="Digite o novo texto de substituição"
+            />
+            <p class="hint muted">
+              A remoção apaga apenas as instruções do texto escolhido, mantendo ilustrações e textos sobrepostos intactos.
+            </p>
+          </div>
+        </div>
+
+        <div class="privacy-pill" title="Todo o processamento ocorre localmente no seu navegador">
+          <strong>Privacidade total:</strong> sem upload, sem telemetria, sem coleta de dados, sem cookies e sem rastreamento.
+        </div>
+
+        <div class="actions">
+          <button id="analyzeBtn" class="btn secondary" disabled>Analisar ocorrências</button>
+          <button id="cleanBtn" class="btn primary" disabled>Aplicar no PDF</button>
+          <button id="downloadBtn" class="btn success hidden">Baixar PDF editado</button>
+        </div>
+      </section>
+
+      <div id="statusBanner" class="banner hidden" role="status"></div>
+
+      <section id="statsCard" class="card hidden">
+        <div id="statsGrid" class="stats-grid"></div>
+      </section>
+
+      <section id="previewCard" class="card hidden">
+        <div class="preview-header">
+          <div class="step-head" style="margin-bottom: 0;">
+            <span class="step-num">3</span>
+            <h2>Pré-visualização (Antes vs. Depois)</h2>
+          </div>
+          <div class="pager">
+            <select id="affectedSelect" class="select hidden" title="Ir para página afetada"></select>
+            <button id="prevPageBtn" class="btn small secondary">Anterior</button>
+            <span id="pageIndicator" class="page-indicator">Página 1 / 1</span>
+            <button id="nextPageBtn" class="btn small secondary">Próxima</button>
+          </div>
+        </div>
+        <div class="preview-grid">
+          <div class="preview-pane">
+            <div class="pane-label">Antes (Original)</div>
+            <div class="canvas-wrap"><canvas id="canvasBefore"></canvas></div>
+          </div>
+          <div class="preview-pane">
+            <div class="pane-label pane-label-after">Depois (Editado)</div>
+            <div class="canvas-wrap"><canvas id="canvasAfter"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <details id="logsCard" class="card hidden">
+        <summary>Logs de Diagnóstico (Estrutura Interna do PDF)</summary>
+        <pre id="logsOutput" class="logs"></pre>
+      </details>
+
+      <footer class="footer muted">
+        Processamento 100% local no navegador via memória (ArrayBuffer/Blob). Sem upload, sem backend, sem cookies, sem telemetria e sem coleta de dados.
+      </footer>
+    </main>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

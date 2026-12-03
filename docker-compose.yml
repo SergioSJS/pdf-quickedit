@@ -1,0 +1,7 @@
+services:
+  pdf-cleaner:
+    build: .
+    container_name: pdf-cleaner
+    ports:
+      - "8088:80"
+    restart: unless-stopped
