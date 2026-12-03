@@ -252,27 +252,36 @@ function makeCompressedStream(
   return newStream;
 }
 
-/**
- * Executa a remoção cirúrgica 100% em memória preservando /Outlines e /Annots.
- */
-export async function cleanPdf(
+const yieldToMain = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+async function processWithPdfLib(
   pdfBytes: Uint8Array,
+  targets: string[],
   options: CleanOptions
-): Promise<CleanResult> {
-  const targets = options.targets.map((t) => t.trim()).filter((t) => t.length > 0);
-  if (targets.length === 0) {
-    throw new Error('Informe ao menos um texto da marca d’água para remover.');
-  }
+): Promise<{
+  cleanedBytes: Uint8Array;
+  totalPages: number;
+  pagesModified: number;
+  totalRemovedBlocks: number;
+  pageDetails: PageCleanDetail[];
+}> {
+  options.onProgress?.(0, 1, 'Carregando estrutura do PDF...');
+  await yieldToMain();
 
   const pdfDoc = await PDFDocument.load(pdfBytes, { password: '' });
   const pages = pdfDoc.getPages();
-  const logs: string[] = [];
   const pageDetails: PageCleanDetail[] = [];
+  const xobjectCache = new Map<string, { modified: boolean; removedCount: number }>();
 
   let pagesModified = 0;
   let totalRemovedBlocks = 0;
 
   for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+    if (pIdx % 15 === 0) {
+      options.onProgress?.(pIdx + 1, pages.length, `Limpando página ${pIdx + 1} de ${pages.length}...`);
+      await yieldToMain();
+    }
+
     const page = pages[pIdx];
     const pageNum = pIdx + 1;
     const fontCMaps = getFontCMapsForPage(page.node);
@@ -313,7 +322,6 @@ export async function cleanPdf(
         const res = cleanStreamBytes(decoded, fontCMaps, targets, options);
 
         if (res.modified && res.onlyWatermark && options.mode === 'remove') {
-          // Nível 1: Stream inteiro pertence só à marca d'água -> remove do array /Contents
           arrayModified = true;
           pageStrategy = 'isolated-stream';
           pageRemoved += res.removedCount;
@@ -340,12 +348,25 @@ export async function cleanPdf(
       }
     }
 
-    // Nível 2: Verifica Form XObjects da página se ainda não encontrou nada (ou como complemento)
+    // Nível 2: Verifica Form XObjects da página (com cache para evitar reprocessamento)
     const resources = page.node.lookup(PDFName.of('Resources'));
     if (resources instanceof PDFDict) {
       const xobjects = resources.lookup(PDFName.of('XObject'));
       if (xobjects instanceof PDFDict) {
         for (const key of xobjects.keys()) {
+          const xoRef = xobjects.get(key);
+          const refKey = xoRef instanceof PDFRef ? xoRef.toString() : null;
+
+          if (refKey && xobjectCache.has(refKey)) {
+            const cached = xobjectCache.get(refKey)!;
+            if (cached.modified) {
+              if (pageStrategy === 'none') pageStrategy = 'form-xobject';
+              pageRemoved += cached.removedCount;
+              notes.push(`Form XObject ${key.asString()} (compartilhado) já limpo`);
+            }
+            continue;
+          }
+
           const xo = xobjects.lookup(key);
           if (xo instanceof PDFStream) {
             const subtype = xo.dict.lookup(PDFName.of('Subtype'))?.toString();
@@ -355,9 +376,11 @@ export async function cleanPdf(
                 const xoCMaps = getFontCMapsForPage(xo.dict);
                 const mergedCMaps = new Map([...fontCMaps, ...xoCMaps]);
                 const res = cleanStreamBytes(decoded, mergedCMaps, targets, options);
+                if (refKey) {
+                  xobjectCache.set(refKey, { modified: res.modified, removedCount: res.removedCount });
+                }
                 if (res.modified) {
                   const newXo = makeCompressedStream(xo.dict, res.bytes, pdfDoc);
-                  const xoRef = xobjects.get(key);
                   if (xoRef instanceof PDFRef) {
                     pdfDoc.context.assign(xoRef, newXo);
                   }
@@ -366,7 +389,7 @@ export async function cleanPdf(
                   notes.push(`Form XObject ${key.asString()} limpo (${res.removedCount})`);
                 }
               } catch {
-                // Ignora Form XObjects com filtros não-Flate (ex: imagem)
+                if (refKey) xobjectCache.set(refKey, { modified: false, removedCount: 0 });
               }
             }
           }
@@ -387,13 +410,42 @@ export async function cleanPdf(
     });
   }
 
-  // Salva com useObjectStreams: false para evitar corrupção de /ObjStm em PDFs descriptografados
+  options.onProgress?.(pages.length, pages.length, 'Gerando arquivo PDF final...');
+  await yieldToMain();
+
   const cleanedBytes = await pdfDoc.save({ useObjectStreams: false });
 
-  // Revalidação pós-limpeza com pdf.js
+  return {
+    cleanedBytes,
+    totalPages: pages.length,
+    pagesModified,
+    totalRemovedBlocks,
+    pageDetails,
+  };
+}
+
+/**
+ * Executa a remoção cirúrgica 100% em memória preservando /Outlines e /Annots.
+ */
+export async function cleanPdf(
+  pdfBytes: Uint8Array,
+  options: CleanOptions
+): Promise<CleanResult> {
+  const targets = options.targets.map((t) => t.trim()).filter((t) => t.length > 0);
+  if (targets.length === 0) {
+    throw new Error('Informe ao menos um texto alvo para editar.');
+  }
+
+  const { cleanedBytes, totalPages, pagesModified, totalRemovedBlocks, pageDetails } =
+    await processWithPdfLib(pdfBytes, targets, options);
+
+  // Dá chance ao GC de liberar a AST do pdf-lib antes da revalidação no pdf.js
+  await yieldToMain();
+  options.onProgress?.(0, totalPages, 'Validando resultado e links...');
+
   const pdfjsLib = ensurePdfJsWorker();
   const checkDoc = await pdfjsLib.getDocument({
-    data: new Uint8Array(cleanedBytes),
+    data: cleanedBytes.slice(),
     verbosity: 0,
   }).promise;
 
@@ -401,11 +453,15 @@ export async function cleanPdf(
   let totalAnnotsAfter = 0;
   const outlineAfter = await checkDoc.getOutline();
 
-  if (options.mode === 'remove') {
-    for (let p = 1; p <= checkDoc.numPages; p++) {
-      const pg = await checkDoc.getPage(p);
-      const annots = await pg.getAnnotations();
-      totalAnnotsAfter += annots.filter((a: { subtype?: string }) => a.subtype === 'Link').length;
+  for (let p = 1; p <= checkDoc.numPages; p++) {
+    if (p % 20 === 0) {
+      options.onProgress?.(p, checkDoc.numPages, `Validando página ${p} de ${checkDoc.numPages}...`);
+    }
+    const pg = await checkDoc.getPage(p);
+    const annots = await pg.getAnnotations();
+    totalAnnotsAfter += annots.filter((a: { subtype?: string }) => a.subtype === 'Link').length;
+
+    if (options.mode === 'remove') {
       const tc = await pg.getTextContent();
       for (const it of tc.items as Array<{ str?: string }>) {
         if (it.str && matchesAnyTarget(it.str, targets)) {
@@ -413,21 +469,16 @@ export async function cleanPdf(
         }
       }
     }
-  } else {
-    for (let p = 1; p <= checkDoc.numPages; p++) {
-      const pg = await checkDoc.getPage(p);
-      const annots = await pg.getAnnotations();
-      totalAnnotsAfter += annots.filter((a: { subtype?: string }) => a.subtype === 'Link').length;
-    }
+    pg.cleanup();
   }
 
   await checkDoc.destroy();
 
-  logs.push(
-    `Limpeza concluída: ${pagesModified}/${pages.length} página(s) modificada(s), ${totalRemovedBlocks} bloco(s) processado(s).`,
+  const logs = [
+    `Limpeza concluída: ${pagesModified}/${totalPages} página(s) modificada(s), ${totalRemovedBlocks} bloco(s) processado(s).`,
     `Revalidação pdf.js: ${remainingMatches} ocorrência(s) restante(s).`,
-    `Estrutura preservada: Bookmarks=${outlineAfter?.length ?? 0}, Links=${totalAnnotsAfter}.`
-  );
+    `Estrutura preservada: Bookmarks=${outlineAfter?.length ?? 0}, Links=${totalAnnotsAfter}.`,
+  ];
 
   return {
     cleanedBytes,

@@ -32,6 +32,7 @@ export interface CleanOptions {
   targets: string[];
   mode: CleanMode;
   replacementText?: string;
+  onProgress?: (current: number, total: number, phase: string) => void;
 }
 
 export interface CleanResult {

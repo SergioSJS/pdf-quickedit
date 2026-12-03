@@ -4,11 +4,11 @@ export async function renderPdfPageToCanvas(
   pdfBytes: Uint8Array,
   pageNumber: number,
   canvas: HTMLCanvasElement,
-  scale = 1.5
+  scale = 1.35
 ): Promise<void> {
   const pdfjsLib = ensurePdfJsWorker();
   const loadingTask = pdfjsLib.getDocument({
-    data: new Uint8Array(pdfBytes),
+    data: pdfBytes.slice(),
     verbosity: 0,
   });
   const doc = await loadingTask.promise;
@@ -29,5 +29,6 @@ export async function renderPdfPageToCanvas(
     await page.render({ canvasContext: ctx, viewport, canvas }).promise;
   }
 
+  page.cleanup();
   await doc.destroy();
 }

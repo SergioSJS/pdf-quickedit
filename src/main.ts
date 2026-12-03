@@ -89,10 +89,9 @@ async function updatePreview() {
     affectedSelect.value = String(currentPage);
   }
 
-  await Promise.all([
-    renderPdfPageToCanvas(originalBytes, currentPage, canvasBefore, 1.35),
-    renderPdfPageToCanvas(lastClean.cleanedBytes, currentPage, canvasAfter, 1.35),
-  ]);
+  // Renderiza sequencialmente para evitar 2 cópias de PDFs grandes abertas no worker ao mesmo tempo
+  await renderPdfPageToCanvas(originalBytes, currentPage, canvasBefore, 1.35);
+  await renderPdfPageToCanvas(lastClean.cleanedBytes, currentPage, canvasAfter, 1.35);
 }
 
 function resetApp() {
@@ -146,7 +145,9 @@ async function runAnalysis() {
   analyzeBtn.textContent = 'Analisando...';
 
   try {
-    const res = await inspectPdf(originalBytes, getTargets());
+    const res = await inspectPdf(originalBytes, getTargets(), (cur, total) => {
+      analyzeBtn.textContent = `Analisando (${cur}/${total})...`;
+    });
     lastInspect = res;
 
     renderStats([
@@ -217,6 +218,9 @@ async function runClean() {
       targets,
       mode,
       replacementText: replacementInput.value,
+      onProgress: (_cur, _total, phase) => {
+        cleanBtn.textContent = phase;
+      },
     });
     lastClean = res;
 

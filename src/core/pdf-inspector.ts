@@ -20,13 +20,14 @@ export function matchesAnyTarget(text: string, targets: string[]): boolean {
  */
 export async function inspectPdf(
   pdfBytes: Uint8Array,
-  rawTargets: string[]
+  rawTargets: string[],
+  onProgress?: (current: number, total: number) => void
 ): Promise<InspectResult> {
   const pdfjsLib = ensurePdfJsWorker();
   const targets = normalizeTargets(rawTargets);
 
   const loadingTask = pdfjsLib.getDocument({
-    data: new Uint8Array(pdfBytes),
+    data: pdfBytes.slice(),
     verbosity: 0,
   });
   const doc = await loadingTask.promise;
@@ -40,6 +41,9 @@ export async function inspectPdf(
   const lineFreq = new Map<string, number>();
 
   for (let p = 1; p <= doc.numPages; p++) {
+    if (onProgress && (p === 1 || p % 10 === 0 || p === doc.numPages)) {
+      onProgress(p, doc.numPages);
+    }
     const page = await doc.getPage(p);
     const annots = await page.getAnnotations();
     totalAnnots += annots.filter((a: { subtype?: string }) => a.subtype === 'Link').length;
@@ -74,6 +78,8 @@ export async function inspectPdf(
         affectedSet.add(p);
       }
     }
+
+    page.cleanup();
   }
 
   // Sugere textos que aparecem em >= 50% das páginas (típico de carimbo)
