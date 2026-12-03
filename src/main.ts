@@ -1,6 +1,5 @@
 import './style.css';
 import { inspectPdf } from './core/pdf-inspector.ts';
-import { cleanPdf } from './core/pdf-cleaner.ts';
 import { renderPdfPageToCanvas } from './ui/preview.ts';
 import type { CleanMode, CleanResult, InspectResult } from './core/types.ts';
 
@@ -29,7 +28,7 @@ const canvasAfter = document.getElementById('canvasAfter') as HTMLCanvasElement;
 const logsCard = document.getElementById('logsCard') as HTMLDetailsElement;
 const logsOutput = document.getElementById('logsOutput') as HTMLPreElement;
 
-let originalBytes: Uint8Array | null = null;
+let originalFile: File | null = null;
 let originalFileName = 'documento.pdf';
 let lastInspect: InspectResult | null = null;
 let lastClean: CleanResult | null = null;
@@ -79,7 +78,7 @@ function refreshChipStates() {
 }
 
 async function updatePreview() {
-  if (!originalBytes || !lastClean) return;
+  if (!originalFile || !lastClean) return;
   const totalPages = lastInspect?.numPages ?? 1;
   pageIndicator.textContent = `Página ${currentPage} / ${totalPages}`;
   prevPageBtn.disabled = currentPage <= 1;
@@ -89,13 +88,13 @@ async function updatePreview() {
     affectedSelect.value = String(currentPage);
   }
 
-  // Renderiza sequencialmente para evitar 2 cópias de PDFs grandes abertas no worker ao mesmo tempo
-  await renderPdfPageToCanvas(originalBytes, currentPage, canvasBefore, 1.35);
+  const beforeBytes = new Uint8Array(await originalFile.arrayBuffer());
+  await renderPdfPageToCanvas(beforeBytes, currentPage, canvasBefore, 1.35);
   await renderPdfPageToCanvas(lastClean.cleanedBytes, currentPage, canvasAfter, 1.35);
 }
 
 function resetApp() {
-  originalBytes = null;
+  originalFile = null;
   lastInspect = null;
   lastClean = null;
   currentPage = 1;
@@ -119,14 +118,15 @@ async function handleFile(file: File) {
     return;
   }
 
+  originalFile = file;
   originalFileName = file.name;
-  originalBytes = new Uint8Array(await file.arrayBuffer());
   lastClean = null;
   lastInspect = null;
   currentPage = 1;
 
-  fileLabel.innerHTML = `<strong>${file.name}</strong> carregado em memória`;
-  fileMeta.textContent = `${(originalBytes.length / 1024).toFixed(1)} KB`;
+  const sizeMb = (file.size / 1024 / 1024).toFixed(2);
+  fileLabel.innerHTML = `<strong>${file.name}</strong> pronto para processamento local`;
+  fileMeta.textContent = file.size > 1024 * 1024 ? `${sizeMb} MB` : `${(file.size / 1024).toFixed(1)} KB`;
   resetBtn.classList.remove('hidden');
   analyzeBtn.disabled = false;
   cleanBtn.disabled = false;
@@ -140,12 +140,13 @@ async function handleFile(file: File) {
 }
 
 async function runAnalysis() {
-  if (!originalBytes) return;
+  if (!originalFile) return;
   analyzeBtn.disabled = true;
   analyzeBtn.textContent = 'Analisando...';
 
   try {
-    const res = await inspectPdf(originalBytes, getTargets(), (cur, total) => {
+    const bytes = new Uint8Array(await originalFile.arrayBuffer());
+    const res = await inspectPdf(bytes, getTargets(), (cur, total) => {
       analyzeBtn.textContent = `Analisando (${cur}/${total})...`;
     });
     lastInspect = res;
@@ -201,8 +202,47 @@ async function runAnalysis() {
   }
 }
 
+function runCleanInWorker(
+  pdfBuffer: ArrayBuffer,
+  targets: string[],
+  mode: CleanMode,
+  replacementText: string,
+  onProgress: (phase: string) => void
+): Promise<CleanResult> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(new URL('./workers/cleaner.worker.ts', import.meta.url), {
+      type: 'module',
+    });
+
+    worker.onmessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (data.type === 'progress') {
+        onProgress(data.phase);
+      } else if (data.type === 'done') {
+        const res = data.result;
+        const cleanedBytes = new Uint8Array(res.cleanedBytes as ArrayBuffer);
+        worker.terminate();
+        resolve({ ...res, cleanedBytes });
+      } else if (data.type === 'error') {
+        worker.terminate();
+        reject(new Error(data.message));
+      }
+    };
+
+    worker.onerror = (err) => {
+      worker.terminate();
+      reject(new Error(err.message || 'Erro interno no Web Worker ao processar PDF.'));
+    };
+
+    worker.postMessage(
+      { pdfBuffer, targets, mode, replacementText },
+      [pdfBuffer]
+    );
+  });
+}
+
 async function runClean() {
-  if (!originalBytes) return;
+  if (!originalFile) return;
   const targets = getTargets();
   if (targets.length === 0) {
     showBanner('Informe ou selecione pelo menos um texto alvo antes de aplicar.', true);
@@ -210,24 +250,26 @@ async function runClean() {
   }
 
   cleanBtn.disabled = true;
-  cleanBtn.textContent = 'Processando...';
+  cleanBtn.textContent = 'Preparando arquivo...';
+  lastClean = null;
 
   try {
     const mode = getSelectedMode();
-    const res = await cleanPdf(originalBytes, {
+    const pdfBuffer = await originalFile.arrayBuffer();
+    const res = await runCleanInWorker(
+      pdfBuffer,
       targets,
       mode,
-      replacementText: replacementInput.value,
-      onProgress: (_cur, _total, phase) => {
+      replacementInput.value,
+      (phase) => {
         cleanBtn.textContent = phase;
-      },
-    });
+      }
+    );
     lastClean = res;
 
     renderStats([
       { label: 'Páginas editadas', value: `${res.pagesModified} / ${lastInspect?.numPages ?? '?'}` },
       { label: 'Blocos editados', value: String(res.totalRemovedBlocks) },
-      { label: 'Restantes (pdf.js)', value: String(res.remainingMatches) },
       { label: 'Bookmarks após', value: res.hasOutlinesAfter ? 'Preservados' : '0' },
       { label: 'Links após', value: String(res.totalAnnotsAfter) },
     ]);
@@ -253,7 +295,7 @@ async function runClean() {
 
     showBanner(
       res.totalRemovedBlocks > 0
-        ? `Pronto! ${res.totalRemovedBlocks} bloco(s) processado(s) em ${res.pagesModified} página(s). Restantes: ${res.remainingMatches}.`
+        ? `Pronto! ${res.totalRemovedBlocks} bloco(s) processado(s) em ${res.pagesModified} página(s).`
         : 'Nenhum bloco correspondente foi encontrado nos streams do PDF.',
       res.totalRemovedBlocks === 0
     );
