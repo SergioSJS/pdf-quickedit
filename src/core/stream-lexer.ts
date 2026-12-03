@@ -1,12 +1,12 @@
 export type StreamToken =
-  | { type: 'literal'; raw: Uint8Array; valueBytes: Uint8Array; start: number; end: number }
-  | { type: 'hex'; raw: Uint8Array; hex: string; start: number; end: number }
-  | { type: 'dict'; raw: Uint8Array; start: number; end: number }
-  | { type: 'array_start'; raw: Uint8Array; start: number; end: number }
-  | { type: 'array_end'; raw: Uint8Array; start: number; end: number }
-  | { type: 'name'; value: string; raw: Uint8Array; start: number; end: number }
-  | { type: 'number'; value: string; raw: Uint8Array; start: number; end: number }
-  | { type: 'operator'; value: string; raw: Uint8Array; start: number; end: number };
+  | { type: 'literal'; valueBytes: Uint8Array; start: number; end: number }
+  | { type: 'hex'; hex: string; start: number; end: number }
+  | { type: 'dict'; start: number; end: number }
+  | { type: 'array_start'; start: number; end: number }
+  | { type: 'array_end'; start: number; end: number }
+  | { type: 'name'; value: string; start: number; end: number }
+  | { type: 'number'; value: string; start: number; end: number }
+  | { type: 'operator'; value: string; start: number; end: number };
 
 export type InstructionOperand =
   | Exclude<StreamToken, { type: 'array_start' | 'array_end' }>
@@ -34,12 +34,16 @@ const isDelimiter = (c: number): boolean =>
   c === 0x2f ||
   c === 0x25;
 
-function bytesToLatin1(bytes: Uint8Array): string {
+function bytesToLatin1Range(bytes: Uint8Array, start: number, end: number): string {
   let s = '';
-  for (let i = 0; i < bytes.length; i++) {
+  for (let i = start; i < end; i++) {
     s += String.fromCharCode(bytes[i]);
   }
   return s;
+}
+
+function bytesToLatin1(bytes: Uint8Array): string {
+  return bytesToLatin1Range(bytes, 0, bytes.length);
 }
 
 export function latin1ToBytes(str: string): Uint8Array {
@@ -62,8 +66,66 @@ export function escapePdfLiteral(str: string): Uint8Array {
 }
 
 /**
+ * Avança o índice além de uma string literal `(...)`, respeitando escapes e parênteses aninhados.
+ */
+function skipLiteralString(bytes: Uint8Array, pos: number): number {
+  const len = bytes.length;
+  let depth = 1;
+  let i = pos + 1;
+  while (i < len && depth > 0) {
+    const c = bytes[i];
+    if (c === 0x5c /* \ */) {
+      i += 2;
+    } else if (c === 0x28 /* ( */) {
+      depth++;
+      i++;
+    } else if (c === 0x29 /* ) */) {
+      depth--;
+      i++;
+    } else {
+      i++;
+    }
+  }
+  return Math.min(i, len);
+}
+
+/**
+ * Avança o índice além de uma imagem inline `BI ... ID <dados binários> EI`.
+ */
+function skipInlineImage(bytes: Uint8Array, pos: number): number {
+  const len = bytes.length;
+  let i = pos;
+  // Procura operador ID seguido de 1 whitespace
+  while (i + 2 < len) {
+    if (
+      bytes[i] === 0x49 /* I */ &&
+      bytes[i + 1] === 0x44 /* D */ &&
+      (i === pos || isWhitespace(bytes[i - 1]) || isDelimiter(bytes[i - 1])) &&
+      isWhitespace(bytes[i + 2])
+    ) {
+      i += 3;
+      break;
+    }
+    i++;
+  }
+  // Procura delimitador \sEI(\s|$)
+  while (i + 2 < len) {
+    if (
+      isWhitespace(bytes[i]) &&
+      bytes[i + 1] === 0x45 /* E */ &&
+      bytes[i + 2] === 0x49 /* I */ &&
+      (i + 3 >= len || isWhitespace(bytes[i + 3]) || isDelimiter(bytes[i + 3]))
+    ) {
+      return i + 3;
+    }
+    i++;
+  }
+  return len;
+}
+
+/**
  * Tokenizer seguro de Content Streams PDF (lida com strings literais,
- * escapes, octais, hex, arrays e dicionários).
+ * escapes, octais, hex, arrays, dicionários aninhados e imagens inline).
  */
 export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
   const len = bytes.length;
@@ -99,7 +161,7 @@ export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
           else if (esc === 0x74) { chars.push(0x09); i++; }
           else if (esc === 0x62) { chars.push(0x08); i++; }
           else if (esc === 0x66) { chars.push(0x0c); i++; }
-          else if (esc === 0x0d) { i++; if (bytes[i] === 0x0a) i++; }
+          else if (esc === 0x0d) { i++; if (i < len && bytes[i] === 0x0a) i++; }
           else if (esc === 0x0a) { i++; }
           else if (esc >= 0x30 && esc <= 0x37) {
             let oct = String.fromCharCode(esc);
@@ -127,7 +189,6 @@ export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
       }
       tokens.push({
         type: 'literal',
-        raw: bytes.slice(start, i),
         valueBytes: Uint8Array.from(chars),
         start,
         end: i,
@@ -141,11 +202,24 @@ export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
         let depth = 1;
         i += 2;
         while (i < len && depth > 0) {
-          if (bytes[i] === 0x3c && bytes[i + 1] === 0x3c) { depth++; i += 2; }
-          else if (bytes[i] === 0x3e && bytes[i + 1] === 0x3e) { depth--; i += 2; }
-          else i++;
+          const c = bytes[i];
+          if (c === 0x28 /* ( */) {
+            i = skipLiteralString(bytes, i);
+          } else if (c === 0x3c && i + 1 < len && bytes[i + 1] === 0x3c) {
+            depth++;
+            i += 2;
+          } else if (c === 0x3c /* < */) {
+            i++;
+            while (i < len && bytes[i] !== 0x3e) i++;
+            if (i < len && bytes[i] === 0x3e) i++;
+          } else if (c === 0x3e && i + 1 < len && bytes[i + 1] === 0x3e) {
+            depth--;
+            i += 2;
+          } else {
+            i++;
+          }
         }
-        tokens.push({ type: 'dict', raw: bytes.slice(start, i), start, end: i });
+        tokens.push({ type: 'dict', start, end: i });
       } else {
         i++;
         let hex = '';
@@ -154,18 +228,18 @@ export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
           if (!isWhitespace(c)) hex += String.fromCharCode(c);
         }
         if (i < len && bytes[i] === 0x3e) i++;
-        tokens.push({ type: 'hex', raw: bytes.slice(start, i), hex, start, end: i });
+        tokens.push({ type: 'hex', hex, start, end: i });
       }
       continue;
     }
 
     if (ch === 0x5b /* [ */) {
-      tokens.push({ type: 'array_start', raw: bytes.slice(start, i + 1), start, end: i + 1 });
+      tokens.push({ type: 'array_start', start, end: i + 1 });
       i++;
       continue;
     }
     if (ch === 0x5d /* ] */) {
-      tokens.push({ type: 'array_end', raw: bytes.slice(start, i + 1), start, end: i + 1 });
+      tokens.push({ type: 'array_end', start, end: i + 1 });
       i++;
       continue;
     }
@@ -173,18 +247,28 @@ export function tokenizeContentStream(bytes: Uint8Array): StreamToken[] {
     if (ch === 0x2f /* / */) {
       i++;
       while (i < len && !isWhitespace(bytes[i]) && !isDelimiter(bytes[i])) i++;
-      const name = bytesToLatin1(bytes.slice(start, i));
-      tokens.push({ type: 'name', value: name, raw: bytes.slice(start, i), start, end: i });
+      const name = bytesToLatin1Range(bytes, start, i);
+      tokens.push({ type: 'name', value: name, start, end: i });
       continue;
     }
 
     while (i < len && !isWhitespace(bytes[i]) && !isDelimiter(bytes[i])) i++;
-    const word = bytesToLatin1(bytes.slice(start, i));
+    if (i === start) {
+      // Garantia anti-loop-infinito para delimitadores inesperados (ex.: '>', ')', '{', '}')
+      i++;
+      continue;
+    }
+
+    const word = bytesToLatin1Range(bytes, start, i);
+    if (word === 'BI') {
+      i = skipInlineImage(bytes, i);
+      continue;
+    }
+
     const isNum = /^[+-]?(\d+\.?\d*|\.\d+)$/.test(word);
     tokens.push({
       type: isNum ? 'number' : 'operator',
       value: word,
-      raw: bytes.slice(start, i),
       start,
       end: i,
     });

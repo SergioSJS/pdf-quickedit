@@ -1,4 +1,5 @@
 import { ensurePdfJsWorker } from './pdfjs-setup.ts';
+import { matchesAnyTarget } from './match.ts';
 import type { InspectResult, MatchOccurrence } from './types.ts';
 
 function normalizeTargets(targets: string[]): string[] {
@@ -7,10 +8,7 @@ function normalizeTargets(targets: string[]): string[] {
     .filter((t) => t.length > 0);
 }
 
-export function matchesAnyTarget(text: string, targets: string[]): boolean {
-  const lower = text.toLowerCase();
-  return targets.some((t) => lower.includes(t.toLowerCase()));
-}
+export { matchesAnyTarget };
 
 /**
  * Analisa o PDF em memória via pdf.js:

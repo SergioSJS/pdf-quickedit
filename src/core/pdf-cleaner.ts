@@ -18,7 +18,7 @@ import {
   latin1ToBytes,
   type StreamInstruction,
 } from '../core/stream-lexer.ts';
-import { matchesAnyTarget } from '../core/pdf-inspector.ts';
+import { matchesAnyTarget } from './match.ts';
 import type { CleanOptions, CleanResult, PageCleanDetail } from '../core/types.ts';
 
 interface TextOpEntry {
@@ -92,6 +92,15 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
   return out;
 }
 
+function containsBT(bytes: Uint8Array): boolean {
+  for (let i = 0; i + 1 < bytes.length; i++) {
+    if (bytes[i] === 0x42 /* B */ && bytes[i + 1] === 0x54 /* T */) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Cirurgia em um Content Stream:
  * - Remove blocos BT..ET (e q..Q envolvente quando exclusivo) ou
@@ -103,6 +112,10 @@ function cleanStreamBytes(
   targets: string[],
   options: CleanOptions
 ): { modified: boolean; bytes: Uint8Array; removedCount: number; onlyWatermark: boolean } {
+  if (!containsBT(rawBytes)) {
+    return { modified: false, bytes: rawBytes, removedCount: 0, onlyWatermark: false };
+  }
+
   const tokens = tokenizeContentStream(rawBytes);
   const instructions = parseInstructions(tokens);
 
@@ -287,7 +300,7 @@ export async function cleanPdf(
   let totalRemovedBlocks = 0;
 
   for (let pIdx = 0; pIdx < pages.length; pIdx++) {
-    if (pIdx % 15 === 0) {
+    if (pIdx % 5 === 0) {
       options.onProgress?.(
         pIdx + 1,
         pages.length,
